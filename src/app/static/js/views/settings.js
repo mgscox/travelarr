@@ -1,6 +1,7 @@
 import {
   MEDIA_VERSIONS, S, dev, fmtBytes, h, nav, post, toast, view,
 } from '../core.js';
+import { syncPanel } from '../watchsync.js';
 
 export function renderSettings() {
   const st = S.state;
@@ -134,6 +135,7 @@ export function renderSettings() {
           'Plex server\'s CPU or GPU, and the new file stays in your Plex library until you delete it in Plex ',
           '(Settings > Optimized Versions). travelarr then copies it like any other version. With this off, ',
           'travelarr only reads from Plex.'))),
+    syncPanel(),
     h('div', { class: 'panel' }, h('h2', {}, 'Storage'),
       h('p', {}, `Device name: ${st.device}`,
         h('span', { class: 'muted small' }, ' (the Unraid server name or host name; set TRAVELARR_NAME to change it)')),

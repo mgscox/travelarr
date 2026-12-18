@@ -1889,6 +1889,186 @@ class DeviceNameTest(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
 
+class WatchSyncTest(PlexFixture):
+    """Watched-state sync with a second Plex server that plays the copies (opt-in)."""
+    NAS_MOVIES, NAS_TV = "/nas/Media/Movies", "/nas/Media/TV-Shows"
+
+    def setUp(self):
+        super().setUp()
+        self.sign_in_and_connect()
+        self.nas = FakePlex()   # the Plex server on the travel NAS, on the same account
+        self.addCleanup(self.nas.stop)
+        self.nas.identity_id, self.nas.name = "nas1", "Travel"
+        self.nas.roots = (self.NAS_MOVIES, self.NAS_TV)
+        for v in self.nas.movies:
+            v.update(rk=v["rk"] + 5000, watched=False, file=v["file"].replace(MOVIES, self.NAS_MOVIES))
+        for e in self.nas.episodes:
+            e.update(guid=f"plex://episode/{e['rk']}", rk=e["rk"] + 5000, watched=False,
+                     file=e["file"].replace(TV, self.NAS_TV))
+        self.fake.peers.append(self.nas)
+        self.c.post("/api/queue", json={"keys": ["101", "200"], "mode": "all"})   # Heat and Show A's 3 episodes
+        self.drain()
+
+    # helpers ---------------------------------------------------------------
+    def on(self):
+        r = self.c.post("/api/settings", json={"syncServerId": "nas1", "syncServerName": "Travel"})
+        self.assertEqual(r.status_code, 200, r.text)
+        return r.json()
+
+    def check(self):
+        r = self.c.post("/api/watchsync/check")
+        self.assertEqual(r.status_code, 200, r.text)
+        return r.json()
+
+    def ids(self, d, group):
+        return sorted(i["id"] for i in d["groups"][group])
+
+    def apply(self, *ids, flips=(), token=None):
+        token = token or self.check()["token"]
+        return self.c.post("/api/watchsync/apply", json={"token": token, "ids": list(ids), "flips": list(flips)})
+
+    def item(self, fake, rk):
+        return next(v for v in fake.movies + fake.episodes if v["rk"] == rk)
+
+    def watch(self, fake, rk, at=None):
+        fake.clock += 60
+        self.item(fake, rk).update(watched=True, viewed_at=at or fake.clock)
+
+    def unwatch(self, fake, rk):
+        self.item(fake, rk).update(watched=False, viewed_at=None)
+
+    def first_sync(self):
+        self.on()
+        r = self.apply("101", "201")
+        self.assertEqual(r.json(), {"toSource": 0, "toTarget": 2, "failed": 0, "skipped": 0})
+
+    # tests -----------------------------------------------------------------
+    def test_off_by_default(self):
+        st = self.c.get("/api/state").json()
+        self.assertEqual((st["syncEnabled"], st["syncServer"]), (False, None))
+        self.c.post("/api/resync/check", json={"path": ""})
+        self.c.get("/api/library/1")
+        for r in (self.c.post("/api/watchsync/check"),
+                  self.c.post("/api/watchsync/apply", json={"token": "srv1|nas1", "ids": [], "flips": []})):
+            self.assertEqual((r.status_code, r.json()["code"]), (409, "sync_off"))
+        self.assertEqual(self.nas.requests, [])   # the second server is never asked anything
+        self.assertEqual(self.store.rows("SELECT * FROM watch_sync"), [])
+
+    def test_names_come_from_plex(self):
+        st = self.on()
+        self.assertEqual((st["syncEnabled"], st["syncServer"]["id"], st["syncServer"]["name"]), (True, "nas1", "Travel"))
+        d = self.check()
+        self.assertEqual((d["source"], d["target"], d["token"]), ("Home", "Travel", "srv1|nas1"))
+        self.assertEqual(self.c.get("/api/state").json()["syncServer"]["conn"]["name"], "Travel")
+
+    def test_first_sync_watched_wins(self):
+        self.on()
+        d = self.check()
+        self.assertEqual((d["checked"], d["agree"]), (4, 2))   # 202 and 203 are unwatched on both
+        self.assertEqual(self.ids(d, "toTarget"), ["101", "201"])
+        self.assertEqual(self.ids(d, "toSource") + self.ids(d, "unwatch") + self.ids(d, "conflicts"), [])
+        self.assertFalse(self.item(self.nas, 5101)["watched"])   # a check writes nothing to Plex
+        self.first_sync()
+        self.assertTrue(self.item(self.nas, 5101)["watched"] and self.item(self.nas, 5201)["watched"])
+        d = self.check()
+        self.assertEqual((d["agree"], sum(len(d["groups"][g]) for g in ("toSource", "toTarget", "unwatch", "conflicts"))),
+                         (4, 0))   # the time the write stamped on the NAS is not a new change
+
+    def test_watched_on_the_nas_marks_the_source(self):
+        self.first_sync()
+        self.watch(self.nas, 5202)
+        d = self.check()
+        self.assertEqual(self.ids(d, "toSource"), ["202"])
+        self.assertEqual(d["groups"]["toSource"][0]["at"], self.item(self.nas, 5202)["viewed_at"])
+        self.assertIn("Show A S01E02", d["groups"]["toSource"][0]["label"])
+        self.assertEqual(self.apply("202").json()["toSource"], 1)
+        self.assertTrue(self.item(self.fake, 202)["watched"])
+        # copy unwatched now leaves it out
+        show = self.c.get("/api/item/200").json()
+        self.assertTrue(next(e for s in show["seasons"] for e in s["episodes"] if e["ratingKey"] == "202")["watched"])
+
+    def test_unwatch_on_one_side_reaches_the_other(self):
+        self.first_sync()
+        self.unwatch(self.nas, 5101)
+        d = self.check()
+        self.assertEqual(d["groups"]["unwatch"], [{"id": "101", "label": "Heat (1995)", "on": "target"}])
+        self.assertEqual(self.apply("101").json()["toSource"], 1)
+        self.assertFalse(self.item(self.fake, 101)["watched"])
+        self.unwatch(self.fake, 201)   # and the other way
+        d = self.check()
+        self.assertEqual([(i["id"], i["on"]) for i in d["groups"]["unwatch"]], [("201", "source")])
+        self.apply("201")
+        self.assertFalse(self.item(self.nas, 5201)["watched"])
+
+    def test_conflict_defaults_to_the_side_with_a_time_and_can_be_flipped(self):
+        self.first_sync()
+        self.unwatch(self.nas, 5101)
+        self.watch(self.fake, 101)   # watched again at home after the sync
+        d = self.check()
+        c = d["groups"]["conflicts"]
+        self.assertEqual([(i["id"], i["pick"], i["source"]["watched"], i["target"]["watched"]) for i in c],
+                         [("101", "source", True, False)])
+        r = self.apply("101", flips=["101"]).json()   # keep the NAS's un-watch
+        self.assertEqual((r["toSource"], r["toTarget"]), (1, 0))
+        self.assertFalse(self.item(self.fake, 101)["watched"])
+        self.assertEqual(self.check()["agree"], 4)
+
+    def test_pairing(self):
+        self.on()
+        self.item(self.nas, 5101)["guid"] = "com.plexapp.agents.imdb://tt0113277"   # legacy agent: path pairs it
+        self.item(self.nas, 5201)["guid"] = "plex://episode/somewhere-else"          # matched to another entry
+        ep = self.item(self.nas, 5203)
+        ep["file"] = f"{self.NAS_TV}/Show A/Season 02/renamed.mkv"                   # renamed: its GUID pairs it
+        self.watch(self.nas, 5203)
+        self.nas.episodes = [e for e in self.nas.episodes if e["rk"] != 5202]        # not scanned yet
+        d = self.check()
+        self.assertEqual(self.ids(d, "toTarget"), ["101"])
+        self.assertEqual(self.ids(d, "toSource"), ["203"])
+        self.assertEqual(self.ids(d, "mismatched"), ["201"])
+        self.assertEqual(self.ids(d, "unmatched"), ["202"])
+
+    def test_a_failed_write_changes_nothing(self):
+        self.on()
+        self.nas.scrobble_status = 500
+        r = self.apply("101", "201").json()
+        self.assertEqual((r["toTarget"], r["failed"]), (0, 2))
+        self.assertEqual(self.ids(self.check(), "toTarget"), ["101", "201"])   # offered again
+        self.nas.scrobble_status = None
+        self.assertEqual(self.apply("101").json()["toTarget"], 1)
+
+    def test_rows_in_step_by_now_are_skipped(self):
+        self.on()
+        token = self.check()["token"]
+        self.watch(self.nas, 5101)   # someone watched it meanwhile
+        r = self.apply("101", "201", token=token).json()
+        self.assertEqual((r["toTarget"], r["skipped"]), (1, 1))
+
+    def test_refusals(self):
+        self.on()
+        for body in ({"token": "srv1|nas1", "ids": ["x"]}, {"token": "srv1|nas1", "ids": ["1", "1"]},
+                     {"token": "srv1|nas1", "ids": "101"}, {"token": "srv1|nas1", "ids": [], "flips": [5]}):
+            self.assertEqual(self.c.post("/api/watchsync/apply", json=body).status_code, 400, body)
+        r = self.c.post("/api/watchsync/apply", json={"token": "srv1|other", "ids": ["101"]})
+        self.assertEqual((r.status_code, r.json()["code"]), (409, "changed"))
+        with resync_mod.LOCK:   # one re-sync or sync at a time
+            self.assertEqual(self.c.post("/api/watchsync/check").status_code, 409)
+        self.assertEqual(self.c.post("/api/settings", json={"syncServerId": "srv1"}).status_code, 400)
+        self.assertEqual(self.c.post("/api/settings", json={"syncServerId": 5}).status_code, 400)
+
+    def test_turning_it_off_and_signing_out_clear_the_server(self):
+        self.on()
+        st = self.c.post("/api/settings", json={"syncServerId": None}).json()
+        self.assertEqual((st["syncEnabled"], st["syncServer"]), (False, None))
+        self.assertEqual(self.c.post("/api/settings", json={"syncAllowRelay": True}).status_code, 409)
+        self.on()
+        st = self.c.post("/api/settings", json={"syncPreferredUrl": self.nas.url, "syncAllowRelay": True}).json()
+        self.assertEqual((st["syncServer"]["preferredUrl"], st["syncServer"]["allowRelay"]), (self.nas.url, True))
+        self.check()
+        self.assertEqual(self.c.get("/api/state").json()["syncServer"]["conn"]["kind"], "manual")
+        self.c.post("/api/auth/signout")
+        self.assertFalse(any(self.store.get(k) for k in ("sync_server_id", "sync_server_name", "sync_preferred_url")))
+
+
 class ResyncTest(PlexFixture):
     """Re-sync: compare the copies in a Local Files folder with Plex and bring them up to date."""
     HEAT_DIR = "Movies/Heat (1995)"

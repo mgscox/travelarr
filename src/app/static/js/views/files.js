@@ -1,6 +1,7 @@
 import {
   S, api, dev, errorPanel, fmtBytes, h, nav, post, toast, view,
 } from '../core.js';
+import { syncButton } from '../watchsync.js';
 
 const MAX_SELECT = 500;  // the delete API's limit per request
 
@@ -135,6 +136,7 @@ export async function renderFiles() {
   paintMore();
   view.replaceChildren(...[
     h('div', { class: 'bar' }, crumbs,
+      syncButton(),
       h('button', { class: 'btn small', onclick: () => nav.openResync(path) }, 'Re-sync from Plex'),
       h('button', { class: 'btn small', onclick: nav.render }, 'Refresh')),
     summary,

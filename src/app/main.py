@@ -20,12 +20,13 @@ from fastapi.staticfiles import StaticFiles
 from plexapi.exceptions import BadRequest, NotFound, Unauthorized
 
 from . import auth as auth_mod
-from . import resync
+from . import resync, watchsync
 from .paths import (ListingChanged, PathError, abs_path, delete_entry, list_dir, local_entry, real_rel,
                     touches)
 from .plexgw import OPTIMIZE, VERSION_PREFS, NotReady, OtherServer, PlexGateway
 from .resync import ResyncError
 from .store import Store, label, now
+from .watchsync import SyncError
 from .worker import CHANGED, Downloader
 
 VERSION = "3.8.0"
@@ -83,7 +84,12 @@ def create_app(data_dir: str | None = None, media_root: str | None = None,
     store.media_root = media_root
     auth = auth_mod.Auth(store)
     auth.startup(os.environ if env is None else env)
-    gw = (gateway_factory or (lambda s: PlexGateway(s, VERSION)))(store)
+    make_gw = gateway_factory or (lambda s: PlexGateway(s, VERSION))
+    gw = make_gw(store)
+    # The Plex server watched-state sync compares with (opt-in, see watchsync.py). It
+    # shares the sign-in and only connects once Settings names a server and a sync runs.
+    sync_gw = make_gw(store)
+    sync_gw.prefix = "sync_"
     dl = Downloader(store, gw, media_root, device)
 
     @asynccontextmanager
@@ -99,7 +105,7 @@ def create_app(data_dir: str | None = None, media_root: str | None = None,
 
     app = FastAPI(title="travelarr", version=VERSION, lifespan=lifespan,
                   docs_url=None, redoc_url=None, openapi_url=None)
-    app.state.store, app.state.gw, app.state.dl = store, gw, dl
+    app.state.store, app.state.gw, app.state.dl, app.state.sync_gw = store, gw, dl, sync_gw
 
     def err(status: int, msg: str, code: str = "error") -> JSONResponse:
         return JSONResponse({"error": msg, "code": code}, status_code=status)
@@ -123,6 +129,24 @@ def create_app(data_dir: str | None = None, media_root: str | None = None,
     @app.exception_handler(ResyncError)
     async def _re(_r, e):
         return err(e.status, str(e), "resync")
+
+    @app.exception_handler(SyncError)
+    async def _se(_r, e):
+        return err(e.status, str(e), e.code)
+
+    def clear_sync() -> None:
+        for k in PlexGateway.SERVER_KEYS:
+            store.set(sync_gw.key(k), None)
+        sync_gw.reset()
+
+    def sync_state() -> dict | None:
+        sid = store.get(sync_gw.key("server_id"))
+        if not sid:
+            return None
+        return {"id": sid, "name": store.get(sync_gw.key("server_name")),
+                "preferredUrl": store.get(sync_gw.key("preferred_url")),
+                "allowRelay": bool(store.get(sync_gw.key("allow_relay"), False)),
+                "conn": sync_gw.conn, "connError": sync_gw._fail[1] if sync_gw._fail else None}
 
     @app.exception_handler(requests.RequestException)
     async def _rq(_r, e):
@@ -330,6 +354,8 @@ def create_app(data_dir: str | None = None, media_root: str | None = None,
             "workerError": dl.last_error,
             "totals": store.totals(),
             "pendingBytes": store.pending_bytes(),
+            "syncEnabled": watchsync.enabled(store),
+            "syncServer": sync_state(),
         }
 
     @app.post("/api/auth/start")
@@ -342,7 +368,9 @@ def create_app(data_dir: str | None = None, media_root: str | None = None,
 
     @app.post("/api/auth/signout")
     def auth_signout():
-        gw.sign_out()
+        with resync.LOCK:  # never in the middle of a re-sync or watched-state sync
+            gw.sign_out()
+            clear_sync()
         dl.wake()
         return {"ok": True}
 
@@ -355,6 +383,8 @@ def create_app(data_dir: str | None = None, media_root: str | None = None,
         with resync.LOCK:  # never in the middle of a re-sync check
             gw.select_server(body["id"], body.get("name"), body.get("preferredUrl"),
                              bool(body.get("allowRelay")))
+            if store.get(sync_gw.key("server_id")) == body["id"]:  # never sync a server with itself
+                clear_sync()
         dl.wake()  # jobs waiting for this server can run again (and old server's retrying job requeues)
         gw.server()
         dl.reconnected()  # and one waiting to retry tries the new connection now
@@ -400,6 +430,27 @@ def create_app(data_dir: str | None = None, media_root: str | None = None,
         if "paused" in body:
             store.set("paused", bool(body["paused"]))
             dl.wake()
+        if "syncServerId" in body:
+            sid, name = body["syncServerId"], body.get("syncServerName")
+            if sid is not None and not (isinstance(sid, str) and sid and isinstance(name, (str, type(None)))):
+                return err(400, "syncServerId must be a server id or null", "bad_request")
+            if sid is not None and sid == store.get("server_id"):
+                return err(400, "Choose a server other than the one you copy from", "bad_request")
+            with resync.LOCK:  # never in the middle of a watched-state sync
+                if sid is None:
+                    clear_sync()
+                elif sid != store.get(sync_gw.key("server_id")):
+                    sync_gw.select_server(sid, name, None, False)
+        if "syncPreferredUrl" in body or "syncAllowRelay" in body:
+            if not watchsync.enabled(store):
+                return err(409, "Choose a sync server first", "sync_off")
+            url = body.get("syncPreferredUrl", store.get(sync_gw.key("preferred_url")))
+            if not isinstance(url, (str, type(None))):
+                return err(400, "syncPreferredUrl must be an address or empty", "bad_request")
+            with resync.LOCK:
+                sync_gw.select_server(store.get(sync_gw.key("server_id")), store.get(sync_gw.key("server_name")),
+                                      url, bool(body.get("syncAllowRelay",
+                                                         store.get(sync_gw.key("allow_relay"), False))))
         return state()
 
     @app.get("/api/libraries")
@@ -512,6 +563,14 @@ def create_app(data_dir: str | None = None, media_root: str | None = None,
         if d and store.pending_bytes() > d["free"] - dl.reserve_bytes():
             out["warning"] = f"The queue is larger than the free space on {device}; some downloads will fail."
         return out
+
+    @app.post("/api/watchsync/check")
+    def watchsync_check():
+        return watchsync.check(store, gw, sync_gw)
+
+    @app.post("/api/watchsync/apply")
+    def watchsync_apply(body: dict = Body(...)):
+        return watchsync.apply(store, gw, sync_gw, body.get("token"), body.get("ids"), body.get("flips"))
 
     def _job(job_id: int) -> dict:
         j = store.job(job_id)

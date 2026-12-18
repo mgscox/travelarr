@@ -49,6 +49,9 @@ travel NAS.
 - Local Files: browse the share by folder with sizes, and delete movies, shows, seasons or episodes once you have
   watched them.
 - Keeps a free-space reserve on the NAS (10 GB by default).
+- Optional **watched-state sync** for a Plex server that plays the copies on the NAS: choose it in **Settings >
+  Watched state**, then **Sync watched state** in Local Files shows what each server watched that the other did not,
+  and marks it on the other side once you apply. Off by default; nothing syncs on its own.
 - Optional sign-in page with a user name and password, turned on in Settings.
 
 ## Requirements
@@ -168,7 +171,11 @@ Titles with only one version are copied as usual, whatever the choice.
 - After you sign in, travelarr holds a Plex token for your account. Turn on sign-in, keep the port on your LAN or
   travel router, and do not forward it to the internet.
 - "Unwatched" is the watched state of your Plex account at home. What you watch from the NAS is not sent back to
-  Plex.
+  Plex, unless the NAS runs its own Plex server and you turn on watched-state sync for it.
+- Watched-state sync compares only the titles travelarr copied. It pairs each copy with the NAS server's item by the
+  file travelarr wrote (and by Plex's id for a renamed file), so the NAS library's agent does not matter. Whichever
+  server changed since the last sync wins; when both did, the preview shows a conflict and lets you choose. Turn off
+  Plex's own **Sync My Watch State and Ratings** while you use it, or the two overwrite each other.
 - A file that is already on the NAS with the same name and size is added to the History instead of being copied
   again.
 - Image-based subtitles stored as separate files (PGS, VobSub) are skipped and noted in the History.
