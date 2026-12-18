@@ -149,8 +149,11 @@ def create_app(data_dir: str | None = None, media_root: str | None = None,
                 "conn": sync_gw.conn, "connError": sync_gw._fail[1] if sync_gw._fail else None}
 
     @app.exception_handler(requests.RequestException)
-    async def _rq(_r, e):
+    async def _rq(r, e):
         gw.invalidate()
+        # Logged: the page shows this only for a moment, so the log is the record of it.
+        log.warning("Plex did not answer %s %s: %s", r.method, r.url.path,
+                    re.sub(r"(?i)(x-plex-token=)[^&\s'\"]+", r"\1<redacted>", str(e)))
         return err(502, f"Plex did not answer: {e}", "network")
 
     def disk() -> dict | None:

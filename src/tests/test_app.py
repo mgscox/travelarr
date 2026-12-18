@@ -1943,6 +1943,24 @@ class WatchSyncTest(PlexFixture):
         self.assertEqual(r.json(), {"toSource": 0, "toTarget": 2, "failed": 0, "skipped": 0})
 
     # tests -----------------------------------------------------------------
+    def test_server_list_failure_is_logged_without_the_token(self):
+        # Settings shows this failure only until the list is asked for again, so the log keeps it.
+        def refused():
+            raise requests.ConnectionError(
+                "HTTPSConnectionPool(host='plex.tv', port=443): Max retries exceeded with url: "
+                "/api/v2/resources?X-Plex-Token=sekrit123 (Caused by NewConnectionError("
+                "'[Errno 111] Connection refused'))")
+        with mock.patch.object(self.gw, "servers", refused), self.assertLogs("travelarr", "WARNING") as logs:
+            r = self.c.get("/api/servers")
+        self.assertEqual(r.status_code, 502)
+        self.assertEqual(r.json()["code"], "network")
+        self.assertIn("Connection refused", r.json()["error"])
+        line = "\n".join(logs.output)
+        self.assertIn("Plex did not answer GET /api/servers", line)
+        self.assertIn("Connection refused", line)
+        self.assertNotIn("sekrit123", line)
+        self.assertIsNone(self.c.get("/api/state").json()["syncServer"])   # still off
+
     def test_off_by_default(self):
         st = self.c.get("/api/state").json()
         self.assertEqual((st["syncEnabled"], st["syncServer"]), (False, None))

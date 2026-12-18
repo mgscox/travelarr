@@ -115,16 +115,29 @@ export function syncPanel() {
     try { await post('/api/settings', body); toast('Saved'); } catch (e) { toast(e.message); }
     await nav.refreshState(); nav.render();
   };
+  // Says why the list holds no server to choose, and stays until the list is asked for again.
+  const listNote = h('div', {});
   let others = null;
+  const again = () => h('div', { class: 'bar' }, h('button', {
+    class: 'btn small', onclick: () => { others = null; load(); },
+  }, 'Search for Plex servers again'));
   const load = () => {
     if (others) return;
     others = [];
+    listNote.replaceChildren(h('p', { class: 'muted small' }, 'Searching for your Plex servers...'));
     api('/api/servers').then(r => {
       others = r.servers.filter(s => s.id !== st.serverId);
       pick.replaceChildren(h('option', { value: '', selected: !cur }, 'Off'),
         ...others.map(s => h('option', { value: s.id, selected: !!cur && cur.id === s.id },
           `${s.name}${s.online ? '' : ' (offline)'}`)));
-    }).catch(e => { others = null; toast(e.message); });
+      listNote.replaceChildren(...(others.length ? [] : [
+        h('p', { class: 'small warn' }, `Your Plex account has no server other than ${src}. `,
+          `Sign in to the Plex server on ${dev()} with the same Plex account, then search again.`),
+        again()]));
+    }).catch(e => {
+      others = null;
+      listNote.replaceChildren(h('p', { class: 'small warn' }, `Could not get your Plex servers: ${e.message}`), again());
+    });
   };
   pick.onfocus = load;
   pick.onpointerdown = load;
@@ -142,6 +155,7 @@ export function syncPanel() {
       `Keep what you watched the same on ${src} and a Plex server that plays the files on ${dev()}. `,
       'Nothing syncs on its own: Local Files gets a Sync watched state button that shows every change first.'),
     h('div', { class: 'field' }, h('label', {}, `Sync with the Plex server on ${dev()}`), pick),
+    listNote,
     cur ? [
       h('p', { class: `small ${cur.connError ? 'warn' : 'muted'}` }, connLine),
       h('p', { class: 'small warn' }, 'Turn off Plex\'s Sync My Watch State and Ratings (plex.tv account settings) ',
