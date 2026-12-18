@@ -45,6 +45,19 @@ CREATE INDEX IF NOT EXISTS jobs_show   ON jobs(show_key);
 CREATE INDEX IF NOT EXISTS jobs_status ON jobs(status);
 CREATE INDEX IF NOT EXISTS jobs_part   ON jobs(part_id);
 CREATE INDEX IF NOT EXISTS jobs_dest   ON jobs(dest_rel);
+-- Watched-state sync (watchsync.py): the watched state two Plex servers last agreed on,
+-- per copied title. Empty unless the sync is turned on.
+CREATE TABLE IF NOT EXISTS watch_sync (
+  source_id   TEXT NOT NULL,          -- the selected server's machine id
+  source_rk   TEXT NOT NULL,          -- the title's rating key there (jobs.rating_key)
+  target_id   TEXT NOT NULL,          -- the server the sync compares with
+  target_rk   TEXT NOT NULL,          -- the same title's rating key there
+  watched     INTEGER NOT NULL,       -- 1 watched, 0 not
+  source_at   INTEGER,                -- each side's lastViewedAt then, by its own clock
+  target_at   INTEGER,
+  synced_at   INTEGER NOT NULL,       -- Unix seconds
+  PRIMARY KEY (source_id, source_rk, target_id)
+);
 CREATE TABLE IF NOT EXISTS sessions (
   token_hash  TEXT PRIMARY KEY,       -- sha256 of the cookie value
   created     INTEGER NOT NULL,       -- Unix seconds
@@ -513,6 +526,22 @@ class Store:
             key = {"done": "done", "failed": "failed"}.get(r["status"], "active")
             d[key] += r["n"]
         return out
+
+    def watch_baselines(self, source_id: str, target_id: str) -> dict[str, dict]:
+        """source rating key -> the state the two servers last agreed on
+        ({target_rk, watched, source_at, target_at})."""
+        return {r["source_rk"]: r for r in self.rows(
+            "SELECT source_rk, target_rk, watched, source_at, target_at FROM watch_sync "
+            "WHERE source_id=? AND target_id=?", (source_id, target_id))}
+
+    def set_watch_baseline(self, source_id: str, source_rk: str, target_id: str, target_rk: str,
+                           watched: bool, source_at: int | None, target_at: int | None) -> None:
+        self.exec("INSERT INTO watch_sync(source_id, source_rk, target_id, target_rk, watched, source_at, "
+                  "target_at, synced_at) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(source_id, source_rk, target_id) "
+                  "DO UPDATE SET target_rk=excluded.target_rk, watched=excluded.watched, "
+                  "source_at=excluded.source_at, target_at=excluded.target_at, synced_at=excluded.synced_at",
+                  (source_id, source_rk, target_id, target_rk, int(bool(watched)), source_at, target_at,
+                   int(time.time())))
 
     def totals(self) -> dict:
         r = self.rows("SELECT status, COUNT(*) n, COALESCE(SUM(size),0) b FROM jobs GROUP BY status")

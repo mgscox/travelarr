@@ -41,6 +41,11 @@ class FakePlex:
         self.content_type: dict[int, str] = {}    # overrides video/x-matroska
         self.xml_instead: set[int] = set()
         self.identity_id = "srv1"
+        self.name = "Home"                        # the name plex.tv lists (servers in `peers` only)
+        self.roots = (MOVIES, TV)                 # the movie and TV library folders
+        self.peers: list[FakePlex] = []           # more servers on the same account (plex.tv resources)
+        self.scrobble_status: int | None = None   # makes /:/scrobble and /:/unscrobble fail with this status
+        self.clock = 1_800_000_000                # lastViewedAt of the next scrobble (seconds, rising)
         self.identity_redirect = False
         self.identity_pad = 0
         self.root_status: int | None = None       # make "/" fail after /identity succeeded
@@ -207,7 +212,8 @@ class FakePlex:
             "ratingKey": m["rk"], "key": f"/library/metadata/{m['rk']}", "guid": m["guid"], "type": "movie",
             "title": m["title"], "titleSort": m["title"], "year": m["year"], "summary": f"About {m['title']}",
             "thumb": f"/library/metadata/{m['rk']}/thumb/1", "librarySectionID": 1, "addedAt": m["added"],
-            "viewCount": 1 if m["watched"] else None}) + ">" + self.part_xml(m, full, folder) + "</Video>"
+            "viewCount": 1 if m["watched"] else None,
+            "lastViewedAt": m.get("viewed_at")}) + ">" + self.part_xml(m, full, folder) + "</Video>"
 
     def show_xml(self):
         s = self.show
@@ -222,16 +228,17 @@ class FakePlex:
     def ep_xml(self, e, full=False, folder=None):
         return "<Video " + attrs({
             "ratingKey": e["rk"], "key": f"/library/metadata/{e['rk']}", "type": "episode",
-            "guid": f"plex://episode/{e['rk']}",
+            "guid": e.get("guid", f"plex://episode/{e['rk']}"),
             "title": e["title"], "grandparentRatingKey": 200, "grandparentTitle": "Show A",
             "grandparentKey": "/library/metadata/200", "parentRatingKey": 200 + e["season"] * 10,
             "parentTitle": f"Season {e['season']}", "parentIndex": e["season"], "index": e["index"],
-            "librarySectionID": 2, "viewCount": 1 if e["watched"] else None}) + ">" + \
+            "librarySectionID": 2, "viewCount": 1 if e["watched"] else None,
+            "lastViewedAt": e.get("viewed_at")}) + ">" + \
             self.part_xml(e, full, folder) + "</Video>"
 
     def folder(self, h, sec: int, parent: str | None):
         """Plex's folder view: the library folder's subfolders and the videos in it."""
-        root = MOVIES if sec == 1 else TV
+        root = self.roots[0] if sec == 1 else self.roots[1]
         videos = [(v, x["file"][len(root) + 1:]) for v in (self.movies if sec == 1 else self.episodes)
                   for x in [v] + v.get("versions", [])
                   if x["file"].startswith(root + "/") and not v.get("no_parts")]
@@ -292,7 +299,7 @@ class FakePlex:
         if path == "/":
             if self.root_status:
                 return self.send(h, self.root_status, b"<html>error</html>", "text/html")
-            return self.mc(h, friendlyName="Home", machineIdentifier="srv1", version="1.41.0.0",
+            return self.mc(h, friendlyName=self.name, machineIdentifier=self.identity_id, version="1.41.0.0",
                            myPlex=1, platform="Linux")
         if path in ("/library", "/library/"):
             return self.mc(h, '<Directory key="sections" title="Library Sections"/>',
@@ -300,12 +307,15 @@ class FakePlex:
         if path == "/library/sections":
             return self.mc(h,
                            f'<Directory key="1" type="movie" title="Movies" agent="tv.plex.agents.movie" '
-                           f'uuid="u1"><Location id="1" path="{MOVIES}"/></Directory>'
+                           f'uuid="u1"><Location id="1" path="{self.roots[0]}"/></Directory>'
                            f'<Directory key="2" type="show" title="TV Shows" agent="tv.plex.agents.series" '
-                           f'uuid="u2"><Location id="2" path="{TV}"/></Directory>', size=2)
+                           f'uuid="u2"><Location id="2" path="{self.roots[1]}"/></Directory>', size=2)
         m = re.fullmatch(r"/library/sections/(\d+)/all", path)
         if m:
             sec = m.group(1)
+            if sec == "2" and q.get("type") == "4":   # every episode of the library, with its files
+                eps = [self.ep_xml(e) for e in self.episodes]
+                return self.mc(h, "".join(eps), size=len(eps), totalSize=len(eps), offset=0, librarySectionID=2)
             items = [(x["title"], x["added"], self.movie_xml(x)) for x in self.movies] if sec == "1" \
                 else [(self.show["title"], 0, self.show_xml())]
             if q.get("title"):
@@ -323,6 +333,16 @@ class FakePlex:
             page = items[start:start + size]
             return self.mc(h, "".join(x for _, x in page), size=len(page), totalSize=len(items),
                            offset=start, librarySectionID=sec)
+        if path in ("/:/scrobble", "/:/unscrobble"):   # mark watched / unwatched, as Plex Web does
+            if self.scrobble_status:
+                return self.send(h, self.scrobble_status, b"<html>refused</html>", "text/html")
+            v = next((x for x in self.movies + self.episodes if str(x["rk"]) == q.get("key")), None)
+            if v is None or q.get("identifier") != "com.plexapp.plugins.library":
+                return self.send(h, 404, b"<html>404</html>", "text/html")
+            v["watched"] = path == "/:/scrobble"
+            self.clock += 60
+            v["viewed_at"] = self.clock if v["watched"] else None
+            return self.send(h, 200, b"", "text/plain")
         if path == "/library/all" and "guid" in q:
             hits = [self.movie_xml(x) for x in self.movies if x["guid"] == q["guid"]]
             if q["guid"] == self.show["guid"]:
@@ -502,7 +522,14 @@ class FakeAccount:
             DEFAULT_SCHEME_ORDER = MyPlexResource.DEFAULT_SCHEME_ORDER
             DEFAULT_IP_ORDER = MyPlexResource.DEFAULT_IP_ORDER
             preferred_connections = MyPlexResource.preferred_connections
-        return [Res()]
+
+        def peer(p):
+            class Peer(Res):
+                name, clientIdentifier = p.name, p.identity_id
+                httpsRequired = p.https_required
+                connections = p.conns if p.conns is not None else [FakeConn(p.url)]
+            return Peer()
+        return [Res()] + [peer(p) for p in fake.peers]
 
     def watchlist(self):
         return [FakeWatch(*w) for w in self.fake.watchlist]

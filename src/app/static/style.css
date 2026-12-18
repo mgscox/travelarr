@@ -172,3 +172,11 @@ select { width: auto; }
 .login-brand .logo::after { left: 9px; top: 6px; width: 8px; height: 14px; }
 .login .btn { width: 100%; margin-top: 6px; }
 .auth-form { max-width: 360px; }
+
+/* watched-state sync (opt-in) */
+.ws-adv { margin-top: 12px; }
+.ws-adv summary { cursor: pointer; color: var(--muted); font-weight: 600; }
+.ep.ws-conflict { flex-wrap: wrap; }
+.ep.ws-conflict .et { flex-basis: calc(100% - 40px); }
+.ws-pick { margin-left: 28px; }
+.ws-pick button { padding: 4px 10px; font-size: 12px; }

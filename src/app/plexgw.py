@@ -330,9 +330,15 @@ def version_count(video) -> int:
 
 
 class PlexGateway:
-    def __init__(self, store, version: str):
+    # Store keys of the server this gateway connects to. A second gateway with
+    # prefix "sync_" reaches the Plex server that watched-state sync compares with
+    # (see watchsync.py); the sign-in, token and every other setting are shared.
+    SERVER_KEYS = ("server_id", "server_name", "preferred_url", "allow_relay")
+
+    def __init__(self, store, version: str, prefix: str = ""):
         self.store = store
         self.version = version
+        self.prefix = prefix
         cid = store.get("client_id")
         if not cid:
             cid = f"travelarr-{uuid.uuid4()}"
@@ -364,6 +370,10 @@ class PlexGateway:
 
     def token(self) -> str | None:
         return self.store.get("token")
+
+    def key(self, name: str) -> str:
+        """The store key of one of SERVER_KEYS for this gateway's server."""
+        return self.prefix + name
 
     def version_pref(self, override: str | None = None) -> str:
         """`override`: a choice for one transfer instead of the setting."""
@@ -449,23 +459,23 @@ class PlexGateway:
     def select_server(self, server_id: str, name: str | None, preferred_url: str | None,
                       allow_relay: bool) -> None:
         with self._lock:  # the id and the cached connection change together
-            self.store.set("server_id", server_id)
-            self.store.set("server_name", name)
-            self.store.set("preferred_url", (preferred_url or "").strip() or None)
-            self.store.set("allow_relay", bool(allow_relay))
+            self.store.set(self.key("server_id"), server_id)
+            self.store.set(self.key("server_name"), name)
+            self.store.set(self.key("preferred_url"), (preferred_url or "").strip() or None)
+            self.store.set(self.key("allow_relay"), bool(allow_relay))
             self.reset()
 
     def snapshot(self) -> tuple[PlexServer, str]:
         """The selected server's connection and id, read together."""
         with self._lock:
-            return self.server(), self.store.get("server_id")
+            return self.server(), self.store.get(self.key("server_id"))
 
     def server_for(self, server_id: str | None) -> PlexServer:
         """The connection to use for one request of a job from server_id: raises
         OtherServer when another server is selected. The caller uses the returned
         object for that request, so a later selection change cannot redirect it."""
         with self._lock:
-            if server_id and self.store.get("server_id") != server_id:
+            if server_id and self.store.get(self.key("server_id")) != server_id:
                 raise OtherServer("this job belongs to another Plex server")
             return self.server()
 
@@ -482,7 +492,7 @@ class PlexGateway:
                 raise
 
     def _connect(self) -> PlexServer:
-        sid = self.store.get("server_id")
+        sid = self.store.get(self.key("server_id"))
         if not sid:
             raise NotReady("Choose your Plex server")
         try:
@@ -498,7 +508,7 @@ class PlexGateway:
             url, more = self._first_reachable(self._auto_candidates(res), sid)
             skipped += more
             kind = self._kind(res, url) if url else None
-        if url is None and not skipped and self.store.get("allow_relay"):
+        if url is None and not skipped and self.store.get(self.key("allow_relay")):
             # Relay addresses are not checked with /identity first; each one gets the
             # token on an authenticated check instead, over https only.
             url, skipped = self._first_reachable(self._relay_candidates(res), sid, RELAY_DEADLINE, tok)
@@ -549,7 +559,7 @@ class PlexGateway:
 
     def _manual_url(self, res, sid: str) -> tuple[str | None, int]:
         """The fixed address if it answers as this server, plus the skipped-probe count."""
-        raw = self.store.get("preferred_url")
+        raw = self.store.get(self.key("preferred_url"))
         if not raw:
             return None, 0
         url, why = _origin(raw)
