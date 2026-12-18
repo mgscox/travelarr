@@ -51,7 +51,8 @@ travel NAS.
 - Keeps a free-space reserve on the NAS (10 GB by default).
 - Optional **watched-state sync** for a Plex server that plays the copies on the NAS: choose it in **Settings >
   Watched state**, then **Sync watched state** in Local Files shows what each server watched that the other did not,
-  and marks it on the other side once you apply. Off by default; nothing syncs on its own.
+  and marks it on the other side once you apply. Off by default; nothing syncs on its own. It can also delete the
+  watched episodes (and, if you ask, movies) from the NAS as part of the sync.
 - Optional sign-in page with a user name and password, turned on in Settings.
 
 ## Requirements
@@ -176,6 +177,10 @@ Titles with only one version are copied as usual, whatever the choice.
   file travelarr wrote (and by Plex's id for a renamed file), so the NAS library's agent does not matter. Whichever
   server changed since the last sync wins; when both did, the preview shows a conflict and lets you choose. Turn off
   Plex's own **Sync My Watch State and Ratings** while you use it, or the two overwrite each other.
+- With **Delete watched episodes** on, the sync preview lists the copies that will be watched once synced, ticked.
+  Each is deleted after the sync, and only once your server at home confirms it is watched, so a failed write never
+  costs you both the file and the record of watching it. The NAS's Plex shows a deleted title as unavailable until it
+  scans the library again or empties its trash.
 - A file that is already on the NAS with the same name and size is added to the History instead of being copied
   again.
 - Image-based subtitles stored as separate files (PGS, VobSub) are skipped and noted in the History.
