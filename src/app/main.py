@@ -137,6 +137,8 @@ def create_app(data_dir: str | None = None, media_root: str | None = None,
     def clear_sync() -> None:
         for k in PlexGateway.SERVER_KEYS:
             store.set(sync_gw.key(k), None)
+        store.set("sync_delete_watched", None)
+        store.set("sync_delete_movies", None)
         sync_gw.reset()
 
     def sync_state() -> dict | None:
@@ -359,6 +361,8 @@ def create_app(data_dir: str | None = None, media_root: str | None = None,
             "pendingBytes": store.pending_bytes(),
             "syncEnabled": watchsync.enabled(store),
             "syncServer": sync_state(),
+            "syncDeleteWatched": bool(store.get("sync_delete_watched", False)),
+            "syncDeleteMovies": bool(store.get("sync_delete_movies", False)),
         }
 
     @app.post("/api/auth/start")
@@ -454,6 +458,14 @@ def create_app(data_dir: str | None = None, media_root: str | None = None,
                 sync_gw.select_server(store.get(sync_gw.key("server_id")), store.get(sync_gw.key("server_name")),
                                       url, bool(body.get("syncAllowRelay",
                                                          store.get(sync_gw.key("allow_relay"), False))))
+        if "syncDeleteWatched" in body or "syncDeleteMovies" in body:
+            if not watchsync.enabled(store):
+                return err(409, "Choose a sync server first", "sync_off")
+            for k, key in (("syncDeleteWatched", "sync_delete_watched"), ("syncDeleteMovies", "sync_delete_movies")):
+                if k in body:
+                    if not isinstance(body[k], bool):
+                        return err(400, f"{k} must be true or false", "bad_request")
+                    store.set(key, body[k])
         return state()
 
     @app.get("/api/libraries")
@@ -573,7 +585,8 @@ def create_app(data_dir: str | None = None, media_root: str | None = None,
 
     @app.post("/api/watchsync/apply")
     def watchsync_apply(body: dict = Body(...)):
-        return watchsync.apply(store, gw, sync_gw, body.get("token"), body.get("ids"), body.get("flips"))
+        return watchsync.apply(store, gw, sync_gw, body.get("token"), body.get("ids"), body.get("flips"),
+                               body.get("deletes"), remove_job)
 
     def _job(job_id: int) -> dict:
         j = store.job(job_id)

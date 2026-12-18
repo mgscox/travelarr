@@ -1923,9 +1923,12 @@ class WatchSyncTest(PlexFixture):
     def ids(self, d, group):
         return sorted(i["id"] for i in d["groups"][group])
 
-    def apply(self, *ids, flips=(), token=None):
+    def apply(self, *ids, flips=(), token=None, deletes=None):
         token = token or self.check()["token"]
-        return self.c.post("/api/watchsync/apply", json={"token": token, "ids": list(ids), "flips": list(flips)})
+        body = {"token": token, "ids": list(ids), "flips": list(flips)}
+        if deletes is not None:
+            body["deletes"] = list(deletes)
+        return self.c.post("/api/watchsync/apply", json=body)
 
     def item(self, fake, rk):
         return next(v for v in fake.movies + fake.episodes if v["rk"] == rk)
@@ -1940,7 +1943,8 @@ class WatchSyncTest(PlexFixture):
     def first_sync(self):
         self.on()
         r = self.apply("101", "201")
-        self.assertEqual(r.json(), {"toSource": 0, "toTarget": 2, "failed": 0, "skipped": 0})
+        self.assertEqual(r.json(), {"toSource": 0, "toTarget": 2, "failed": 0, "skipped": 0, "deleted": 0, "bytes": 0,
+                                    "kept": 0, "busy": 0})
 
     # tests -----------------------------------------------------------------
     def test_server_list_failure_is_logged_without_the_token(self):
@@ -2085,6 +2089,83 @@ class WatchSyncTest(PlexFixture):
         self.assertEqual(self.c.get("/api/state").json()["syncServer"]["conn"]["kind"], "manual")
         self.c.post("/api/auth/signout")
         self.assertFalse(any(self.store.get(k) for k in ("sync_server_id", "sync_server_name", "sync_preferred_url")))
+
+    # deleting watched copies from the NAS (opt-in on top of the sync) ---------------
+    def delete_on(self, movies=False):
+        st = self.c.post("/api/settings", json={"syncDeleteWatched": True, "syncDeleteMovies": movies}).json()
+        self.assertEqual((st["syncDeleteWatched"], st["syncDeleteMovies"]), (True, movies))
+
+    def done(self, rk):
+        return [j for j in self.store.jobs_for(rating_key=rk) if j["status"] == "done"]
+
+    def test_delete_is_off_by_default(self):
+        st = self.on()
+        self.assertEqual((st["syncDeleteWatched"], st["syncDeleteMovies"]), (False, False))
+        self.assertEqual(self.check()["groups"]["delete"], [])
+        r = self.apply("101", deletes=["201"])
+        self.assertEqual((r.status_code, r.json()["code"]), (409, "delete_off"))
+        self.assertTrue(self.item(self.nas, 5101)["watched"] is False and self.done("201"))   # nothing ran
+
+    def test_delete_lists_watched_episodes_and_movies_only_when_asked(self):
+        self.on()
+        self.delete_on()
+        d = self.check()
+        self.assertEqual(self.ids(d, "delete"), ["201"])   # watched once synced; 202/203 unwatched, Heat a movie
+        self.assertEqual(d["groups"]["delete"][0]["size"], sum(j["size"] for j in self.done("201")))
+        self.delete_on(movies=True)
+        self.assertEqual(self.ids(self.check(), "delete"), ["101", "201"])
+        self.watch(self.nas, 5202)   # watched on the NAS: listed as it will be watched once synced
+        self.assertEqual(self.ids(self.check(), "delete"), ["101", "201", "202"])
+        os.remove(self.m(self.done("203")[0]["dest_rel"]))
+        self.watch(self.fake, 203)   # no file left to delete: not listed
+        self.assertNotIn("203", self.ids(self.check(), "delete"))
+
+    def test_delete_after_the_source_confirms(self):
+        self.first_sync()
+        self.delete_on()
+        self.watch(self.nas, 5202)
+        rows = self.done("201") + self.done("202")
+        files = [self.m(j["dest_rel"]) for j in rows]
+        sub = self.m("TV-Shows/Show A/Season 01/Show A - S01E02 - Second.es.srt")
+        self.assertTrue(all(os.path.isfile(f) for f in files + [sub]))
+        r = self.apply("202", deletes=["201", "202"]).json()
+        self.assertEqual((r["toSource"], r["deleted"], r["bytes"], r["kept"]), (1, 2, sum(j["size"] for j in rows), 0))
+        self.assertTrue(self.item(self.fake, 202)["watched"])   # the record of watching it stays on the source
+        self.assertFalse(any(os.path.exists(f) for f in files + [sub]))   # video and subtitles
+        self.assertEqual({self.store.job(j["id"])["status"] for j in rows}, {"removed"})   # History says so
+        d = self.check()
+        self.assertEqual((d["checked"], d["groups"]["delete"]), (2, []))   # gone: not offered again
+
+    def test_nothing_is_deleted_unless_the_source_says_watched(self):
+        self.on()
+        self.delete_on()
+        self.watch(self.nas, 5202)
+        self.fake.scrobble_status = 500   # the write to the source fails
+        r = self.apply("202", deletes=["202"]).json()
+        self.assertEqual((r["failed"], r["deleted"], r["kept"]), (1, 0, 1))
+        self.assertTrue(os.path.isfile(self.m(self.done("202")[0]["dest_rel"])))
+        self.fake.scrobble_status = None
+        self.first_sync()
+        self.unwatch(self.nas, 5201)
+        self.watch(self.fake, 201)   # a conflict; listed for deletion as the watched side wins by default
+        self.assertEqual(self.ids(self.check(), "delete"), ["201", "202"])
+        r = self.apply("201", flips=["201"], deletes=["201"]).json()   # the un-watch kept instead
+        self.assertEqual((r["toSource"], r["deleted"], r["kept"]), (1, 0, 1))
+        self.assertTrue(self.done("201"))
+        self.assertEqual(self.apply(deletes=["203"]).json()["skipped"], 1)   # not listed: not deleted
+
+    def test_delete_settings_need_the_sync_and_go_with_it(self):
+        for body in ({"syncDeleteWatched": True}, {"syncDeleteMovies": True}):
+            self.assertEqual(self.c.post("/api/settings", json=body).status_code, 409)
+        self.on()
+        self.assertEqual(self.c.post("/api/settings", json={"syncDeleteWatched": "yes"}).status_code, 400)
+        self.delete_on(movies=True)
+        st = self.c.post("/api/settings", json={"syncServerId": None}).json()
+        self.assertEqual((st["syncDeleteWatched"], st["syncDeleteMovies"]), (False, False))
+        st = self.on()
+        self.assertEqual(st["syncDeleteWatched"], False)   # choosing the server again starts with it off
+        r = self.c.post("/api/watchsync/apply", json={"token": "srv1|nas1", "ids": [], "deletes": ["x"]})
+        self.assertEqual(r.status_code, 400)
 
 
 class ResyncTest(PlexFixture):

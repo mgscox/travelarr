@@ -180,3 +180,4 @@ select { width: auto; }
 .ep.ws-conflict .et { flex-basis: calc(100% - 40px); }
 .ws-pick { margin-left: 28px; }
 .ws-pick button { padding: 4px 10px; font-size: 12px; }
+.ws-sub { margin-left: 26px; margin-top: 2px; }

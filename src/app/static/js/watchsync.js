@@ -1,6 +1,6 @@
 // Watched-state sync with a second Plex server (opt-in: only while Settings names one).
 import {
-  $, S, api, dev, errorPanel, h, nav, post, toast,
+  $, S, api, dev, errorPanel, fmtBytes, h, nav, post, toast,
 } from './core.js';
 import { closeSheet, openSheet } from './sheet.js';
 
@@ -34,11 +34,22 @@ export async function openWatchSync(back = closeSheet) {
   const g = d.groups;
   const sel = new Set();     // row ids to apply (state changes and conflicts)
   const flips = new Set();   // conflicts the user turned around
+  const del = new Set();     // copies to delete from the NAS (only with "delete watched" on)
   [...g.toSource, ...g.toTarget, ...g.unwatch, ...g.conflicts].forEach(r => sel.add(r.id));
+  g.delete.forEach(r => del.add(r.id));
+  const conflictIds = new Set(g.conflicts.map(r => r.id));
+  const delRows = new Map();
+  // A conflict turned around ends unwatched (the listed side is the watched one), so its copy stays.
+  const kept = id => conflictIds.has(id) && flips.has(id);
+  const delIds = () => [...del].filter(id => !kept(id));
   const btn = h('button', { class: 'btn primary' });
   const paint = () => {
-    btn.textContent = sel.size ? `Apply · ${sel.size} change${sel.size === 1 ? '' : 's'}` : 'Apply';
-    btn.disabled = !sel.size;
+    const n = delIds(), bytes = g.delete.filter(r => n.includes(r.id)).reduce((a, r) => a + r.size, 0);
+    const parts = [sel.size && `${sel.size} change${sel.size === 1 ? '' : 's'}`,
+      n.length && `delete ${n.length} · ${fmtBytes(bytes)}`].filter(Boolean);
+    btn.textContent = parts.length ? `Apply · ${parts.join(' · ')}` : 'Apply';
+    btn.disabled = !parts.length;
+    delRows.forEach((el, id) => { el.hidden = kept(id); });
   };
   const tick = (set, r, checked = true) => {
     const cb = h('input', { type: 'checkbox', checked });
@@ -60,7 +71,10 @@ export async function openWatchSync(back = closeSheet) {
       line.textContent = ` · ${src}: ${state(r.source)} · ${dst}: ${state(r.target)}`;
       seg.replaceChildren(...['source', 'target'].map(s => h('button', {
         type: 'button', class: pick === s ? 'on' : null,
-        onclick: ev => { ev.preventDefault(); if (pick !== s) { flips.has(r.id) ? flips.delete(r.id) : flips.add(r.id); paintC(); } },
+        onclick: ev => {
+          ev.preventDefault();
+          if (pick !== s) { flips.has(r.id) ? flips.delete(r.id) : flips.add(r.id); paintC(); paint(); }
+        },
       }, `Keep ${side(s)}`)));
     };
     paintC();
@@ -71,15 +85,21 @@ export async function openWatchSync(back = closeSheet) {
     note ? h('p', { class: 'muted small' }, note) : null, rows] : null);
   const writes = g.toSource.length + g.toTarget.length + g.unwatch.length + g.conflicts.length;
   btn.onclick = async () => {
+    const deletes = delIds();
+    if (deletes.length && !confirm(`Delete ${deletes.length} watched title(s) from ${dev()}? `
+      + `Each is deleted only once ${src} confirms it is watched.`)) return;
     btn.disabled = true;
     btn.textContent = 'Applying...';
     try {
-      const r = await post('/api/watchsync/apply', { token: d.token, ids: [...sel], flips: [...flips] });
+      const r = await post('/api/watchsync/apply', { token: d.token, ids: [...sel], flips: [...flips], deletes });
       const parts = [r.toSource && `${r.toSource} on ${src}`, r.toTarget && `${r.toTarget} on ${dst}`]
         .filter(Boolean);
-      const extra = [r.failed && `${r.failed} failed (see the log)`, r.skipped && `${r.skipped} already in step`]
+      const extra = [r.deleted && `deleted ${r.deleted} from ${dev()} (${fmtBytes(r.bytes)})`,
+        r.kept && `kept ${r.kept}: not watched on ${src}`, r.busy && `${r.busy} busy, try again`,
+        r.failed && `${r.failed} failed (see the log)`, r.skipped && `${r.skipped} already in step`]
         .filter(Boolean);
-      toast([parts.length ? `Updated ${parts.join(', ')}` : 'Nothing updated', ...extra].join(' · '));
+      toast([parts.length ? `Updated ${parts.join(', ')}` : (deletes.length ? '' : 'Nothing updated'), ...extra]
+        .filter(Boolean).join(' · ') || 'Nothing changed');
       S.dirty = true;
       nav.refreshState();
       if (stillOpen(srid)) back();
@@ -98,6 +118,11 @@ export async function openWatchSync(back = closeSheet) {
     group(`Mark watched on ${dst}`, g.toTarget.map(r => row(sel, r, `watched on ${src}${fmtDay(r.at)}`))),
     group('Mark unwatched', g.unwatch.map(r => row(sel, r, `marked unwatched on ${side(r.on)}`))),
     group('Conflicts', g.conflicts.map(conflict), 'Both servers changed since the last sync. The newer change is picked; you can turn it around.'),
+    group(`Delete from ${dev()}`, g.delete.map(r => {
+      const el = row(del, r, `watched · ${fmtBytes(r.size)}`);
+      delRows.set(r.id, el);
+      return el;
+    }), `Deleted after the sync, once ${src} confirms each is watched.`),
     group('Not synced', [
       ...g.mismatched.map(r => quiet(r, `${src} and ${dst} matched different titles`)),
       ...g.unmatched.map(r => quiet(r, `not in ${dst}'s Plex yet; scan the library there`))]),
@@ -148,6 +173,10 @@ export function syncPanel() {
   };
   const url = h('input', { type: 'url', value: (cur && cur.preferredUrl) || '', placeholder: 'Found through Plex when empty' });
   const relay = h('input', { type: 'checkbox', checked: !!(cur && cur.allowRelay) });
+  const delWatched = h('input', { type: 'checkbox', checked: !!st.syncDeleteWatched });
+  delWatched.onchange = () => save({ syncDeleteWatched: delWatched.checked });
+  const delMovies = h('input', { type: 'checkbox', checked: !!st.syncDeleteMovies });
+  delMovies.onchange = () => save({ syncDeleteMovies: delMovies.checked });
   const connLine = !cur ? null : cur.conn ? `Connected via ${cur.conn.kind}: ${cur.conn.url}`
     : cur.connError ? `Not connected: ${cur.connError}` : 'Connects when you sync';
   return h('div', { class: 'panel' }, h('h2', {}, 'Watched state'),
@@ -160,6 +189,10 @@ export function syncPanel() {
       h('p', { class: `small ${cur.connError ? 'warn' : 'muted'}` }, connLine),
       h('p', { class: 'small warn' }, 'Turn off Plex\'s Sync My Watch State and Ratings (plex.tv account settings) ',
         'while this is on: the two would overwrite each other.'),
+      h('label', { class: 'check small' }, delWatched, `Delete watched episodes from ${dev()} after syncing`),
+      h('p', { class: 'muted small ws-sub' }, `Listed in the sync preview, ticked; each is deleted only once ${src} `,
+        'confirms it is watched, so the record of watching it stays.'),
+      st.syncDeleteWatched ? h('label', { class: 'check small ws-sub' }, delMovies, 'Also delete watched movies') : null,
       h('details', { class: 'ws-adv' }, h('summary', { class: 'small' }, `Connection to ${cur.name}`),
         h('div', { class: 'field' }, h('label', {}, 'Fixed address (optional)'), url),
         h('label', { class: 'check small' }, relay, 'Allow Plex Relay'),

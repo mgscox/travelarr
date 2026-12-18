@@ -20,16 +20,24 @@ watched wins.
 A check never writes to Plex; it records the agreements it sees. Apply checks again
 and writes only the rows that are still out of step, then reads both items back and
 records what they agree on.
+
+With "delete watched episodes" on (and "also movies" for movies), the check also lists
+the copies whose state after the sync is watched. Apply deletes one only after the
+writes, and only once the source server, read again, reports it watched: a failed
+write or an unreachable source deletes nothing, so a file and the record of having
+watched it are never lost together.
 """
 from __future__ import annotations
 
 import logging
+import os
 import posixpath
 import re
 
 import requests
 from plexapi.exceptions import NotFound, PlexApiException
 
+from .paths import PathError, abs_path
 from .resync import LOCK
 from .store import label
 
@@ -61,13 +69,32 @@ def _state(v) -> dict:
     return {"watched": bool(getattr(v, "viewCount", 0)), "at": int(at.timestamp()) if at else None}
 
 
-def _copied(store, sid: str) -> dict[str, dict]:
-    """Rating key -> the earliest done row of each movie or episode copied from sid."""
-    out: dict[str, dict] = {}
+def _copied(store, sid: str) -> dict[str, list[dict]]:
+    """Rating key -> the done rows of each movie or episode copied from sid, earliest
+    first (a title copied in several versions or parts has several)."""
+    out: dict[str, list[dict]] = {}
     for r in store.rows("SELECT * FROM jobs WHERE status='done' AND server_id=? "
                         "AND kind IN ('movie','episode') ORDER BY id", (sid,)):
-        out.setdefault(r["rating_key"], r)
+        out.setdefault(r["rating_key"], []).append(r)
     return out
+
+
+def _on_disk(store, rows: list[dict]) -> list[dict]:
+    out = []
+    for r in rows:
+        try:
+            if os.path.isfile(abs_path(store.media_root, r["dest_rel"])):
+                out.append(r)
+        except PathError:
+            continue
+    return out
+
+
+def _delete_kinds(store) -> set[str]:
+    """What 'delete watched' covers: nothing (off), episodes, or episodes and movies."""
+    if not store.get("sync_delete_watched"):
+        return set()
+    return {"episode", "movie"} if store.get("sync_delete_movies") else {"episode"}
 
 
 def _fetch(srv, keys: list[str]) -> dict[str, object]:
@@ -161,11 +188,12 @@ def _plan(store, gw, sync_gw) -> dict:
     source = _fetch(srv, list(rows))
     by_path, by_guid = _index(tsrv)
     base = store.watch_baselines(sid, tid)
-    groups: dict[str, list] = {k: [] for k in (*ACTIONS, "mismatched", "unmatched")}
+    groups: dict[str, list] = {k: [] for k in (*ACTIONS, "delete", "mismatched", "unmatched")}
     pairs: dict[str, dict] = {}
+    kinds = _delete_kinds(store)
     agree = 0
     for rk, sv in source.items():
-        row = rows[rk]
+        row = rows[rk][0]
         item = {"id": rk, "label": label(row)}
         tv, why = _pair(row, sv, by_path, by_guid)
         if tv is None:
@@ -177,6 +205,10 @@ def _plan(store, gw, sync_gw) -> dict:
         b = b if b and b["target_rk"] == trk else None
         pair = {"rk": rk, "trk": trk, "s": s, "t": t, "sv": sv, "tv": tv}
         merged = _merge(s, t, b)
+        after = s["watched"] if merged is None else (s if merged[1] == "source" else t)["watched"]
+        files = _on_disk(store, rows[rk]) if after and row["kind"] in kinds else []
+        if files:
+            groups["delete"].append({**item, "size": sum(r["size"] for r in files)})
         if merged is None:
             agree += 1
             if b is None or (bool(b["watched"]), b["source_at"], b["target_at"]) != (s["watched"], s["at"], t["at"]):
@@ -232,17 +264,23 @@ def _mark(v, watched: bool) -> None:
         v.markUnplayed()
 
 
-def apply(store, gw, sync_gw, token, ids, flips) -> dict:
-    """ids: rows of the check to write; flips: conflicts whose direction the user turned around."""
+def apply(store, gw, sync_gw, token, ids, flips, deletes=None, remove=None) -> dict:
+    """ids: rows of the check to write; flips: conflicts whose direction the user turned
+    around; deletes: titles to delete from the NAS once the source confirms them watched,
+    each done row through `remove` (the Queue's removal: video, subtitles, History)."""
     _require(store)
     ids, flips = _ids(ids, "ids"), set(_ids(flips if flips is not None else [], "flips"))
+    deletes = _ids(deletes if deletes is not None else [], "deletes")
+    if deletes and not _delete_kinds(store):
+        raise SyncError(409, "Deleting watched episodes is off; turn it on in Settings", "delete_off")
     if not LOCK.acquire(blocking=False):
         raise SyncError(409, "A re-sync or watched-state sync is already running")
     try:
         if token != _token(store):
             raise SyncError(409, "The servers changed since the check; check again", "changed")
         p = _plan(store, gw, sync_gw)
-        out = {"toSource": 0, "toTarget": 0, "failed": 0, "skipped": 0}
+        out = {"toSource": 0, "toTarget": 0, "failed": 0, "skipped": 0, "deleted": 0, "bytes": 0, "kept": 0,
+               "busy": 0}
         for rk in ids:
             pair = p["pairs"].get(rk)
             if pair is None:  # in step now, or no longer paired
@@ -267,6 +305,29 @@ def apply(store, gw, sync_gw, token, ids, flips) -> dict:
                 continue
             store.set_watch_baseline(p["sid"], rk, p["tid"], pair["trk"], s["watched"], s["at"], t["at"])
             out["toTarget" if winner == "source" else "toSource"] += 1
+        listed = {i["id"] for i in p["groups"]["delete"]}
+        for rk in deletes:
+            if rk not in listed:
+                out["skipped"] += 1
+                continue
+            try:  # the source's word, read now, after the writes
+                confirmed = _state(p["srv"].fetchItem(int(rk)))["watched"]
+            except (PlexApiException, requests.RequestException) as e:
+                log.warning("not deleting %s: the source could not confirm it is watched: %s", rk, e)
+                confirmed = False
+            if not confirmed:
+                out["kept"] += 1
+                continue
+            files = _on_disk(store, store.rows("SELECT * FROM jobs WHERE status='done' AND server_id=? "
+                                               "AND rating_key=? ORDER BY id", (p["sid"], rk)))
+            if not files:  # gone since the check
+                out["skipped"] += 1
+                continue
+            results = [(r, remove(r)) for r in files]
+            gone = [r for r, res in results if res in ("removed", "deferred")]
+            out["bytes"] += sum(r["size"] for r in gone)
+            out["deleted" if gone and len(gone) == len(results) else "busy"] += 1
+            log.info("deleted %s from the NAS: watched on the source", label(files[0]))
         return out
     finally:
         LOCK.release()
